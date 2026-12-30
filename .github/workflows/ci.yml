@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: "3.11", mcp: "mcp==1.23.3"}   # the oldest we support
+          - {python: "3.13", mcp: "mcp"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: |
+          uv venv --python ${{ matrix.python }} /tmp/env
+          uv pip install --python /tmp/env/bin/python -e . pytest ruff "${{ matrix.mcp }}"
+          /tmp/env/bin/ruff check src tests
+          /tmp/env/bin/python -m pytest -q
