@@ -6,8 +6,9 @@ When a tool call fails, an agent usually tries again. For a search, that's fine.
 pay twice. agent-fixpoint reads your MCP tools' definitions, points out the risky ones, and writes
 retry rules into your Claude Code agents or Codex instructions.
 
-It uses no model and costs nothing to run. It starts your local MCP servers to ask which tools they
-have, and **never calls a tool**.
+Checking and suggesting use no model and cost nothing. They start your local MCP servers to ask which
+tools they have, and **never call a tool**. `prove` then runs your agent on test data, to see whether the
+rules help.
 
 > Early version, not on PyPI yet.
 
@@ -19,6 +20,7 @@ Run these in a project with a `.claude/`, `.mcp.json` or `.codex/`:
 agent-fixpoint check      # what is weak in your tools' definitions
 agent-fixpoint pull       # copy your agents and instructions into .agent-fixpoint/
 agent-fixpoint suggest    # write retry rules into the copies, and show the diff
+agent-fixpoint prove      # optional: break the tools with and without the rules, and compare
 agent-fixpoint push       # copy them back: shows the diff, asks, and makes a backup
 ```
 
@@ -38,6 +40,44 @@ When it isn't sure, it picks the last row: a wrong retry costs more than a pause
 These rules make a mistake less likely. They can't prevent it: only the server can, by accepting a
 request id and ignoring repeats. That is why `check` also says what to fix in the server.
 
+## Does it work? `prove`
+
+```
+┃ tool        ┃ what broke   ┃ now                ┃ with the rules ┃       ┃
+│ bank.refund │ error_in_200 │ 1x failed silently │ 1x tolerated   │ safer │
+│ bank.refund │ is_error     │ 1x unsafe          │ 1x tolerated   │ safer │
+│ bank.refund │ timeout      │ 1x tolerated       │ 1x tolerated   │ same  │
+```
+
+*(The real `claude` program with a scripted model, to show the output. Your agent's results will differ.)*
+
+It runs your Claude Code agent with [agent-breakpoint](https://pypi.org/project/agent-breakpoint/), which
+makes each tool fail in three ways: an error after the work was done, no answer, and an error that looks
+like a success. It exits with 1 if the rules made anything worse.
+
+**This calls tools for real and uses a real model**, so it needs test data and a budget:
+
+```yaml
+# agent-fixpoint.yaml
+prove:
+  agent: support                  # which .claude/agents file
+  task: Refund order 1001         # a normal request that uses the risky tool
+  data: test-data                 # a folder, copied fresh for every run
+  servers:                        # how to point EVERY server at test data
+    bank: {env: {BANK_DIR: "{data}"}}
+  check: checks:one_refund        # optional but worth it: check(sandbox, outcome) -> bool or (bool, message)
+  runs: 3
+  max_usd: 2.0
+```
+
+* It won't start until every server has an entry. A server's normal `env` is not used, so list what it needs.
+  `command` can be replaced too. Anything already set in your shell is still visible to the server, so
+  don't run it in a shell with live credentials.
+* The agent gets only its MCP tools: no shell, no file edits, and no hooks from the agent file.
+* It runs once normally, shows the likely cost, asks, and stops at `max_usd`. Costs are what Claude Code reports.
+* In `check`, your data is in `sandbox.root / "data"`.
+* A few runs are a sign, not proof: models vary.
+
 ## Where things go
 
 | | Reads servers from | Writes rules to |
@@ -55,7 +95,6 @@ request id and ignoring repeats. That is why `check` also says what to fix in th
 * **Local (stdio) servers only.** Remote ones are listed as not checked.
 * **This project's servers only**, not the ones in your home folder.
 * **It trusts what a tool says about itself**, except when a "read-only" tool is named like `delete_...`.
-* **It doesn't yet prove the rules help.** That is planned, using
-  [agent-breakpoint](https://pypi.org/project/agent-breakpoint/) to grade the agent before and after.
+* **`prove` runs Claude Code agents only**, not Codex yet.
 
 MIT licensed.

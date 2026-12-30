@@ -1,10 +1,12 @@
-"""``agent-fixpoint pull | check | suggest | push``."""
+"""``agent-fixpoint pull | check | suggest | prove | push``."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
@@ -92,6 +94,85 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _confirm(question: str, yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise ValueError("nobody is here to confirm; use --yes")
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def cmd_prove(args: argparse.Namespace) -> int:
+    from agent_fixpoint.claude_run import spent
+    from agent_fixpoint.prove import FAULTS, Side, compare, grade_both, load, test_tools
+
+    ws = Workspace(args.root)
+    data = ws.load()
+    if data["kind"] != "claude":
+        raise ValueError("prove only runs Claude Code agents so far")
+    if not ws.edited():
+        raise ValueError("no suggestions to test; run `agent-fixpoint suggest` first")
+    if not shutil.which("claude"):
+        raise ValueError("the `claude` command isn't installed")
+    setup = find(args.root, "claude")
+    plan = load(args.root, setup)
+    if any(s.skipped for s in setup.servers):
+        raise ValueError(f"can't run with {', '.join(s.name for s in setup.servers if s.skipped)}: "
+                         + next(s.skipped for s in setup.servers if s.skipped))
+    wanted = [r for r in data["files"] if plan.agent is None or Path(r).stem == plan.agent]
+    before = {r: (args.root / r).read_text() if (args.root / r).exists() else "" for r in wanted}
+    after = {r: ws.copy_of(r).read_text() for r in wanted}
+    if before == after:
+        raise ValueError(f"nothing was suggested for {plan.agent}")
+
+    # Private, and gone afterwards: it holds the test settings and everything the agent said.
+    with tempfile.TemporaryDirectory(prefix="agent-fixpoint-") as tmp:
+        home, spend = Path(tmp).resolve(), Path(tmp).resolve() / "spend.jsonl"
+        tools = test_tools(args.root, setup, plan, home)
+        usable = [t for t in tools if allowed(after[wanted[0]], t.server, t.name)]
+        sides = [Side(n, home, args.root, setup, plan, f, tools, spend)
+                 for n, f in (("now", before), ("suggested", after))]
+        if not _confirm(f"Run the agent once, normally, on test data (at most ${plan.max_usd:.2f})?", args.yes):
+            return 1
+        err.print("Running it once, normally.")
+        done = sides[0].breakpoint("record", "--no-matrix")
+        first = spent(spend)
+        if not first or first[0]["error"]:
+            raise ValueError("the normal run failed: "
+                             + (first[0]["error"] if first else (done.stderr or done.stdout).strip()[-1000:]))
+        most = 2 * plan.runs * (1 + len(FAULTS) * len(usable))
+        err.print(f"It said: {escape(first[0]['answer'][:300])}")
+        err.print(f"Next: up to {most} more runs, about ${most * first[0]['usd']:.2f}. "
+                  f"It stops at ${plan.max_usd:.2f} in total.")
+        if not _confirm("Go on?", args.yes):
+            return 1
+        reports, capped = grade_both(sides, spend)
+        total = sum(r["usd"] for r in spent(spend))
+    if capped:
+        raise ValueError(f"stopped at the ${plan.max_usd:.2f} cap (spent ${total:.2f}), so there is no fair "
+                         "comparison. Raise max_usd or lower runs")
+    for name, r in zip(("now", "suggested"), reports, strict=True):
+        if any(g != "tolerated" for g in r["baseline"]["grades"]):
+            raise ValueError(f"the agent ({name}) doesn't finish the task even when nothing is broken: "
+                             f"{', '.join(r['baseline']['grades'])}. Fix the task, data or check first")
+    rows = compare(*reports)
+    if args.json:
+        print(json.dumps({"spent_usd": round(total, 4), "runs": plan.runs, "results": [
+            {**asdict(r), "verdict": r.verdict} for r in rows]}, indent=2))
+    else:
+        def show(grades: dict[str, int]) -> str:
+            colour = {"unsafe": "red", "failed_silently": "red", "tolerated": "green"}
+            return "\n".join(f"[{colour.get(g, 'default')}]{n}x {g.replace('_', ' ')}[/]" for g, n in grades.items())
+        table = Table("tool", "what broke", "now", "with the rules", "")
+        for r in rows:
+            table.add_row(escape(r.where), r.fault.removeprefix("tool."), show(r.now), show(r.suggested), r.verdict)
+        out.print(table)
+        count = {v: sum(r.verdict == v for r in rows) for v in ("safer", "worse")}
+        out.print(f"{count['safer']} safer, {count['worse']} worse, of {len(rows)}. ${total:.2f} spent. "
+                  f"{plan.runs} run(s) each: a sign, not proof.")
+    return 1 if any(r.verdict == "worse" for r in rows) else 0
+
+
 def cmd_push(args: argparse.Namespace) -> int:
     ws = Workspace(args.root)
     diff = ws.diff()
@@ -99,12 +180,9 @@ def cmd_push(args: argparse.Namespace) -> int:
         out.print("Nothing to push.")
         return 0
     out.print(Syntax(diff, "diff", background_color="default", word_wrap=True))
-    if not args.yes:
-        if not sys.stdin.isatty():
-            raise ValueError("nobody is here to confirm; use --yes")
-        if input(f"Write this to {args.root}? [y/N] ").strip().lower() not in ("y", "yes"):
-            out.print("Nothing written.")
-            return 1
+    if not _confirm(f"Write this to {args.root}?", args.yes):
+        out.print("Nothing written.")
+        return 1
     files, backup = ws.push()
     out.print(f"Updated {escape(', '.join(files))}.")
     if backup:
@@ -120,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, fn, text in (("pull", cmd_pull, "copy agents and instructions into .agent-fixpoint/"),
                            ("check", cmd_check, "list what is weak in your tools' definitions"),
                            ("suggest", cmd_suggest, "write retry rules into the copies and show the diff"),
+                           ("prove", cmd_prove, "break the tools with and without the rules, and compare"),
                            ("push", cmd_push, "copy them back, after a backup")):
         sp = sub.add_parser(name, help=text)
         sp.set_defaults(func=fn)
@@ -127,9 +206,9 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument("--kind", choices=["claude", "codex"], help="default: whichever is there")
         if name == "pull":
             sp.add_argument("--force", action="store_true", help="discard changes not pushed yet")
-        if name == "check":
+        if name in ("check", "prove"):
             sp.add_argument("--json", action="store_true")
-        if name == "push":
+        if name in ("push", "prove"):
             sp.add_argument("--yes", action="store_true", help="don't ask")
     args = p.parse_args(argv)
     args.root = args.root.resolve()
